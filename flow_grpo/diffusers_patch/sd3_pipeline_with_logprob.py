@@ -3,11 +3,20 @@
 # - It uses the patched version of `sde_step_with_logprob` from `sd3_sde_with_logprob.py`.
 # - It returns all the intermediate latents of the denoising process as well as the log probs of each denoising step.
 from typing import Any, Dict, List, Optional, Union
-import torch
-from diffusers.pipelines.stable_diffusion_3.pipeline_stable_diffusion_3 import retrieve_timesteps
+import paddle
+from ppdiffusers.pipelines.stable_diffusion_3.pipeline_stable_diffusion_3 import retrieve_timesteps
 from .sd3_sde_with_logprob import sde_step_with_logprob
+import paddle.distributed as dist
+import paddle.distributed.fleet as fleet
+try:
+    # paddle.incubate.jit.inference is available in paddle develop but not in paddle 3.0beta, so we add a try except.
+    from paddle.incubate.jit import is_inference_mode
+except:
 
-@torch.no_grad()
+    def is_inference_mode(func):
+        return False
+
+@paddle.no_grad()
 def pipeline_with_logprob(
     self,
     prompt: Union[str, List[str]] = None,
@@ -16,24 +25,23 @@ def pipeline_with_logprob(
     height: Optional[int] = None,
     width: Optional[int] = None,
     num_inference_steps: int = 28,
-    sigmas: Optional[List[float]] = None,
+    timesteps: Optional[List[float]] = None,
     guidance_scale: float = 7.0,
     negative_prompt: Optional[Union[str, List[str]]] = None,
     negative_prompt_2: Optional[Union[str, List[str]]] = None,
     negative_prompt_3: Optional[Union[str, List[str]]] = None,
     num_images_per_prompt: Optional[int] = 1,
-    generator: Optional[Union[torch.Generator, List[torch.Generator]]] = None,
-    latents: Optional[torch.FloatTensor] = None,
-    prompt_embeds: Optional[torch.FloatTensor] = None,
-    negative_prompt_embeds: Optional[torch.FloatTensor] = None,
-    pooled_prompt_embeds: Optional[torch.FloatTensor] = None,
-    negative_pooled_prompt_embeds: Optional[torch.FloatTensor] = None,
+    generator: Optional[Union[paddle.Generator, List[paddle.Generator]]] = None,
+    latents: Optional[paddle.Tensor] = None,
+    prompt_embeds: Optional[paddle.Tensor] = None,
+    negative_prompt_embeds: Optional[paddle.Tensor] = None,
+    pooled_prompt_embeds: Optional[paddle.Tensor] = None,
+    negative_pooled_prompt_embeds: Optional[paddle.Tensor] = None,
     output_type: Optional[str] = "pil",
     joint_attention_kwargs: Optional[Dict[str, Any]] = None,
     clip_skip: Optional[int] = None,
     callback_on_step_end_tensor_inputs: List[str] = ["latents"],
     max_sequence_length: int = 256,
-    skip_layer_guidance_scale: float = 2.8,
     noise_level: float = 0.7,
 ):
     height = height or self.default_sample_size * self.vae_scale_factor
@@ -58,7 +66,6 @@ def pipeline_with_logprob(
     )
 
     self._guidance_scale = guidance_scale
-    self._skip_layer_guidance_scale = skip_layer_guidance_scale
     self._clip_skip = clip_skip
     self._joint_attention_kwargs = joint_attention_kwargs
     self._interrupt = False
@@ -71,11 +78,6 @@ def pipeline_with_logprob(
     else:
         batch_size = prompt_embeds.shape[0]
 
-    device = self._execution_device
-
-    lora_scale = (
-        self.joint_attention_kwargs.get("scale", None) if self.joint_attention_kwargs is not None else None
-    )
     (
         prompt_embeds,
         negative_prompt_embeds,
@@ -93,15 +95,13 @@ def pipeline_with_logprob(
         negative_prompt_embeds=negative_prompt_embeds,
         pooled_prompt_embeds=pooled_prompt_embeds,
         negative_pooled_prompt_embeds=negative_pooled_prompt_embeds,
-        device=device,
         clip_skip=self.clip_skip,
         num_images_per_prompt=num_images_per_prompt,
         max_sequence_length=max_sequence_length,
-        lora_scale=lora_scale,
     )
     if self.do_classifier_free_guidance:
-        prompt_embeds = torch.cat([negative_prompt_embeds, prompt_embeds], dim=0)
-        pooled_prompt_embeds = torch.cat([negative_pooled_prompt_embeds, pooled_prompt_embeds], dim=0)
+        prompt_embeds = paddle.concat([negative_prompt_embeds, prompt_embeds], axis=0)
+        pooled_prompt_embeds = paddle.concat([negative_pooled_prompt_embeds, pooled_prompt_embeds], axis=0)
 
     # 4. Prepare latent variables
     num_channels_latents = self.transformer.config.in_channels
@@ -111,7 +111,6 @@ def pipeline_with_logprob(
         height,
         width,
         prompt_embeds.dtype,
-        device,
         generator,
         latents,
     )
@@ -121,8 +120,7 @@ def pipeline_with_logprob(
     timesteps, num_inference_steps = retrieve_timesteps(
         self.scheduler,
         num_inference_steps,
-        device,
-        sigmas=sigmas,
+        timesteps=timesteps,
         **scheduler_kwargs,
     )
     num_warmup_steps = max(len(timesteps) - num_inference_steps * self.scheduler.order, 0)
@@ -139,33 +137,71 @@ def pipeline_with_logprob(
                 continue
 
             # expand the latents if we are doing classifier free guidance
-            latent_model_input = torch.cat([latents] * 2) if self.do_classifier_free_guidance else latents
+            latent_model_input = paddle.concat([latents] * 2) if self.do_classifier_free_guidance else latents
             # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
             timestep = t.expand(latent_model_input.shape[0])
+
+            enabled_cfg_dp = False
+            if self.transformer.inference_dp_size > 1:
+                enabled_cfg_dp = True
+                assert self.do_classifier_free_guidance, "do_classifier_free_guidance must be true"
+
+            if enabled_cfg_dp:
+                dp_id = self.transformer.dp_id
+                latent_input = paddle.split(latent_model_input, 2, axis=0)[dp_id]
+                timestep_input = paddle.split(timestep, 2, axis=0)[dp_id]
+                prompt_embeds_input = paddle.split(prompt_embeds, 2, axis=0)[dp_id]
+                pooled_prompt_embeds_input = paddle.split(pooled_prompt_embeds, 2, axis=0)[dp_id]
+
+            else:
+                latent_input = latent_model_input
+                timestep_input = timestep
+                prompt_embeds_input = prompt_embeds
+                pooled_prompt_embeds_input = pooled_prompt_embeds
+
             noise_pred = self.transformer(
-                hidden_states=latent_model_input,
-                timestep=timestep,
-                encoder_hidden_states=prompt_embeds,
-                pooled_projections=pooled_prompt_embeds,
+                hidden_states=latent_input,
+                timestep=timestep_input,
+                encoder_hidden_states=prompt_embeds_input,
+                pooled_projections=pooled_prompt_embeds_input,
                 joint_attention_kwargs=self.joint_attention_kwargs,
                 return_dict=False,
-            )[0]
-            noise_pred = noise_pred.to(prompt_embeds.dtype)
+            )
+            # 
+            if is_inference_mode(self.transformer):
+                    # NOTE:(changwenbin,zhoukangkang)
+                    # This is for paddle inference mode
+                    output = noise_pred
+            else:
+                output = noise_pred[0]
+
+            if enabled_cfg_dp:
+                tmp_shape = output.shape
+                tmp_shape[0] *= 2
+                noise_pred = paddle.zeros(tmp_shape, dtype=output.dtype)
+                dist.all_gather(
+                    noise_pred, output, group=fleet.get_hybrid_communicate_group().get_data_parallel_group()
+                )
+            else:
+                noise_pred = output
             # perform guidance
             if self.do_classifier_free_guidance:
                 noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
                 noise_pred = noise_pred_uncond + self.guidance_scale * (noise_pred_text - noise_pred_uncond)
                 
+            noise_pred = noise_pred.to(prompt_embeds.dtype)
             latents_dtype = latents.dtype
-
+            latents = latents.to(prompt_embeds.dtype)
             latents, log_prob, prev_latents_mean, std_dev_t = sde_step_with_logprob(
-                self.scheduler, 
-                noise_pred.float(), 
-                t.unsqueeze(0), 
-                latents.float(),
+                self.scheduler,
+                model_output=noise_pred.astype('float32'),
+                timestep=t.unsqueeze(0),
+                sample=latents.astype('float32'),
                 noise_level=noise_level,
             )
             
+            # Convert latents back to original dtype before storing
+            latents = latents.to(latents_dtype)
             all_latents.append(latents)
             all_log_probs.append(log_prob)
             if latents.dtype != latents_dtype:

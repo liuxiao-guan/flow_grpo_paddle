@@ -1,17 +1,18 @@
 # Copied from another repo, but I can't remember exactly which one.
 
 from collections.abc import Iterable
+from typing import Optional
 
-import torch
+import paddle
 
 
 class EMAModuleWrapper:
     def __init__(
             self,
-            parameters: Iterable[torch.nn.Parameter],
+            parameters: Iterable[paddle.nn.Parameter],
             decay: float = 0.9999,
             update_step_interval: int = 1,
-            device: torch.device | None = None,
+            device: Optional[str] = None,
     ):
         parameters = list(parameters)
         self.ema_parameters = [p.clone().detach().to(device) for p in parameters]
@@ -36,8 +37,8 @@ class EMAModuleWrapper:
             self.decay
         )
 
-    @torch.no_grad()
-    def step(self, parameters: Iterable[torch.nn.Parameter], optimization_step):
+    @paddle.no_grad()
+    def step(self, parameters: Iterable[paddle.nn.Parameter], optimization_step):
         parameters = list(parameters)
 
         one_minus_decay = 1 - self.get_current_decay(optimization_step)
@@ -55,24 +56,28 @@ class EMAModuleWrapper:
                         ema_parameter.add_(parameter_copy)
                         del parameter_copy
 
-    def to(self, device: torch.device = None, dtype: torch.dtype = None) -> None:
+    def to(self, device: str = None, dtype: paddle.dtype = None) -> None:
         self.device = device
         self.ema_parameters = [
-            p.to(device=device, dtype=dtype) if p.is_floating_point() else p.to(device=device)
+            p.to(place=device, dtype=dtype) if p.is_floating_point() else p.to(place=device)
             for p in self.ema_parameters
         ]
 
-    def copy_ema_to(self, parameters: Iterable[torch.nn.Parameter], store_temp: bool = True) -> None:
+    def copy_ema_to(self, parameters: Iterable[paddle.nn.Parameter], store_temp: bool = True) -> None:
         if store_temp:
             self.temp_stored_parameters = [parameter.detach().cpu() for parameter in parameters]
 
         parameters = list(parameters)
         for ema_parameter, parameter in zip(self.ema_parameters, parameters, strict=True):
-            parameter.data.copy_(ema_parameter.to(parameter.device).data)
+            # parameter.data.copy_(ema_parameter.to(device=parameter.place).data)
+            ema_parameter_on_same_device = paddle.to_tensor(ema_parameter.data, place=parameter.place)
+            parameter.set_value(ema_parameter_on_same_device)
 
-    def copy_temp_to(self, parameters: Iterable[torch.nn.Parameter]) -> None:
+    def copy_temp_to(self, parameters: Iterable[paddle.nn.Parameter]) -> None:
         for temp_parameter, parameter in zip(self.temp_stored_parameters, parameters, strict=True):
-            parameter.data.copy_(temp_parameter.data)
+            temp_parameter_on_same_device= paddle.to_tensor(temp_parameter.data, place=parameter.place)
+            parameter.set_value(temp_parameter_on_same_device)
+            #parameter.data.copy_(temp_parameter.data)
 
         self.temp_stored_parameters = None
 

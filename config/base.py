@@ -20,10 +20,12 @@ def get_config():
     # mixed precision training. options are "fp16", "bf16", and "no". half-precision speeds up training significantly.
     config.mixed_precision = "bf16"
     # allow tf32 on Ampere GPUs, which can speed up training.
-    config.allow_tf32 = True
+    # config.allow_tf32 = True
+    # The selected gpu id -1 means use cpu
+    config.device_id = 0
     # whether or not to use LoRA.
     config.use_lora = True
-    config.dataset = ""
+    config.dataset = "/root/paddlejob/workspace/env_run/gxl/flow_grpo/dataset/drawbench"
     config.resolution = 768
 
     ###### Pretrained Model ######

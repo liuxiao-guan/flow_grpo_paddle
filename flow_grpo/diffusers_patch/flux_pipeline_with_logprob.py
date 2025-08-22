@@ -118,6 +118,7 @@ def pipeline_with_logprob(
         self.scheduler.config.get("base_shift", 0.5),
         self.scheduler.config.get("max_shift", 1.15),
     )
+    # 这里出来的timestep长度是六 数值是1000-0 即只取了六步出来 
     timesteps, num_inference_steps = retrieve_timesteps(
         self.scheduler,
         num_inference_steps,
@@ -161,6 +162,7 @@ def pipeline_with_logprob(
             )[0]
             noise_pred = noise_pred.to(prompt_embeds.dtype)
             latents_dtype = latents.dtype
+            # log_prob shape=3 tensor([-1.3082, -1.3113, -1.3128], device='cuda:2')
             latents, log_prob, prev_latents_mean, std_dev_t = sde_step_with_logprob(
                 self.scheduler, 
                 noise_pred.float(), 

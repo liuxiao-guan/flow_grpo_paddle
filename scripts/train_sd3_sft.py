@@ -20,7 +20,7 @@ from flow_grpo.stat_tracking import PerPromptStatTracker
 from flow_grpo.diffusers_patch.sd3_pipeline_with_logprob import pipeline_with_logprob
 from flow_grpo.diffusers_patch.sd3_sde_with_logprob import sde_step_with_logprob
 from flow_grpo.diffusers_patch.train_dreambooth_lora_sd3 import encode_prompt
-import torch
+
 import wandb
 from functools import partial
 import tqdm
@@ -249,7 +249,7 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
         padding="max_length",
         max_length=256,
         truncation=True,
-        return_tensors="pt",
+        return_tensors="pd",
     ).input_ids.to(accelerator.device)
     last_batch_prompt_ids_gather = accelerator.gather(last_batch_prompt_ids).cpu().numpy()
     last_batch_prompts_gather = pipeline.tokenizer.batch_decode(
@@ -607,7 +607,7 @@ def main(_):
                 padding="max_length",
                 max_length=256,
                 truncation=True,
-                return_tensors="pt",
+                return_tensors="pd",
             ).input_ids.to(accelerator.device)
 
             # sample

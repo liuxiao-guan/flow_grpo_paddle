@@ -1,13 +1,13 @@
 from PIL import Image
 import io
 import numpy as np
-import torch
+import paddle
 from collections import defaultdict
 
 def jpeg_incompressibility():
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
         images = [Image.fromarray(image) for image in images]
         buffers = [io.BytesIO() for _ in images]
@@ -31,14 +31,14 @@ def jpeg_compressibility():
 def aesthetic_score():
     from flow_grpo.aesthetic_scorer import AestheticScorer
 
-    scorer = AestheticScorer(dtype=torch.float32).cuda()
+    scorer = AestheticScorer(dtype=paddle.float32).cuda()
 
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8)
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8)
         else:
             images = images.transpose(0, 3, 1, 2)  # NHWC -> NCHW
-            images = torch.tensor(images, dtype=torch.uint8)
+            images = paddle.tensor(images, dtype=paddle.uint8)
         scores = scorer(images)
         return scores, {}
 
@@ -47,12 +47,12 @@ def aesthetic_score():
 def clip_score():
     from flow_grpo.clip_scorer import ClipScorer
 
-    scorer = ClipScorer(dtype=torch.float32).cuda()
+    scorer = ClipScorer(dtype=paddle.float32).cuda()
 
     def _fn(images, prompts, metadata):
-        if not isinstance(images, torch.Tensor):
+        if not isinstance(images, paddle.Tensor):
             images = images.transpose(0, 3, 1, 2)  # NHWC -> NCHW
-            images = torch.tensor(images, dtype=torch.uint8)/255.0
+            images = paddle.tensor(images, dtype=paddle.uint8)/255.0
         scores = scorer(images, prompts)
         return scores, {}
 
@@ -64,14 +64,14 @@ def image_similarity_score(device):
     scorer = ClipScorer(device=device).cuda()
 
     def _fn(images, ref_images):
-        if not isinstance(images, torch.Tensor):
+        if not isinstance(images, paddle.Tensor):
             images = images.transpose(0, 3, 1, 2)  # NHWC -> NCHW
-            images = torch.tensor(images, dtype=torch.uint8)/255.0
-        if not isinstance(ref_images, torch.Tensor):
+            images = paddle.tensor(images, dtype=paddle.uint8)/255.0
+        if not isinstance(ref_images, paddle.Tensor):
             ref_images = [np.array(img) for img in ref_images]
             ref_images = np.array(ref_images)
             ref_images = ref_images.transpose(0, 3, 1, 2)  # NHWC -> NCHW
-            ref_images = torch.tensor(ref_images, dtype=torch.uint8)/255.0
+            ref_images = paddle.tensor(ref_images, dtype=paddle.uint8)/255.0
         scores = scorer.image_similarity(images, ref_images)
         return scores, {}
 
@@ -80,11 +80,11 @@ def image_similarity_score(device):
 def pickscore_score(device):
     from flow_grpo.pickscore_scorer import PickScoreScorer
 
-    scorer = PickScoreScorer(dtype=torch.float32, device=device)
+    scorer = PickScoreScorer(dtype=paddle.float32, device=device)
 
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
             images = [Image.fromarray(image) for image in images]
         scores = scorer(prompts, images)
@@ -95,11 +95,11 @@ def pickscore_score(device):
 def imagereward_score(device):
     from flow_grpo.imagereward_scorer import ImageRewardScorer
 
-    scorer = ImageRewardScorer(dtype=torch.float32, device=device)
+    scorer = ImageRewardScorer(dtype=paddle.float32, device=device)
 
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
             images = [Image.fromarray(image) for image in images]
         prompts = [prompt for prompt in prompts]
@@ -111,11 +111,11 @@ def imagereward_score(device):
 def qwenvl_score(device):
     from flow_grpo.qwenvl import QwenVLScorer
 
-    scorer = QwenVLScorer(dtype=torch.bfloat16, device=device)
+    scorer = QwenVLScorer(dtype=paddle.bfloat16, device=device)
 
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
             images = [Image.fromarray(image) for image in images]
         prompts = [prompt for prompt in prompts]
@@ -131,8 +131,8 @@ def ocr_score(device):
     scorer = OcrScorer()
 
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clip(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
         scores = scorer(images, prompts)
         # change tensor to list
@@ -159,8 +159,8 @@ def deqa_score_remote(device):
 
     def _fn(images, prompts, metadata):
         del prompts
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
         images_batched = np.array_split(images, np.ceil(len(images) / batch_size))
         all_scores = []
@@ -208,8 +208,8 @@ def geneval_score(device):
 
     def _fn(images, prompts, metadatas, only_strict):
         del prompts
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
         images_batched = np.array_split(images, np.ceil(len(images) / batch_size))
         metadatas_batched = np.array_split(metadatas, np.ceil(len(metadatas) / batch_size))
@@ -278,8 +278,8 @@ def unifiedreward_score_remote(device):
     sess.mount("http://", HTTPAdapter(max_retries=retries))
 
     def _fn(images, prompts, metadata):
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
         images_batched = np.array_split(images, np.ceil(len(images) / batch_size))
         prompts_batched = np.array_split(prompts, np.ceil(len(prompts) / batch_size))
@@ -375,8 +375,8 @@ def unifiedreward_score_sglang(device):
 
     def _fn(images, prompts, metadata):
         # 处理Tensor类型转换
-        if isinstance(images, torch.Tensor):
-            images = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+        if isinstance(images, paddle.Tensor):
+            images = (images * 255).round().clamp(0, 255).to(paddle.uint8).cpu().numpy()
             images = images.transpose(0, 2, 3, 1)  # NCHW -> NHWC
         
         # 转换为PIL Image并调整尺寸
@@ -440,7 +440,7 @@ def multi_score(device, score_dict):
     return _fn
 
 def main():
-    import torchvision.transforms as transforms
+    import paddle.vision.transforms as transforms
 
     image_paths = [
         "nasa.jpg",
@@ -450,7 +450,7 @@ def main():
         transforms.ToTensor(),  # Convert to tensor
     ])
 
-    images = torch.stack([transform(Image.open(image_path).convert('RGB')) for image_path in image_paths])
+    images = paddle.stack([transform(Image.open(image_path).convert('RGB')) for image_path in image_paths])
     prompts=[
         'A astronaut’s glove floating in zero-g with "NASA 2049" on the wrist',
     ]
@@ -459,7 +459,7 @@ def main():
         "unifiedreward": 1.0
     }
     # Initialize the multi_score function with a device and score_dict
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = paddle.device("cuda" if paddle.cuda.is_available() else "cpu")
     scoring_fn = multi_score(device, score_dict)
     # Get the scores
     scores, _ = scoring_fn(images, prompts, metadata)

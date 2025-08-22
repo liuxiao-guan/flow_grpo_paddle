@@ -7,12 +7,13 @@ import time
 import json
 import hashlib
 from absl import app, flags
-from accelerate import Accelerator
+from ppdiffusers.accelerate import Accelerator
 from ml_collections import config_flags
-from accelerate.utils import set_seed, ProjectConfiguration
-from accelerate.logging import get_logger
-from diffusers import StableDiffusion3Pipeline
-from diffusers.utils.torch_utils import is_compiled_module
+from ppdiffusers.accelerate.utils import set_seed, ProjectConfiguration
+from ppdiffusers.accelerate.logging import get_logger
+from ppdiffusers import StableDiffusion3Pipeline
+from ppdiffusers.utils.paddle_utils import is_compiled_module
+# from diffusers import StableDiffusion3Pipeline
 import numpy as np
 import flow_grpo.prompts
 import flow_grpo.rewards
@@ -20,16 +21,18 @@ from flow_grpo.stat_tracking import PerPromptStatTracker
 from flow_grpo.diffusers_patch.sd3_pipeline_with_logprob import pipeline_with_logprob
 from flow_grpo.diffusers_patch.sd3_sde_with_logprob import sde_step_with_logprob
 from flow_grpo.diffusers_patch.train_dreambooth_lora_sd3 import encode_prompt
-import torch
+import paddle
 import wandb
 from functools import partial
 import tqdm
 import tempfile
 from PIL import Image
-from peft import LoraConfig, get_peft_model, set_peft_model_state_dict, PeftModel
+from ppdiffusers.peft import LoraConfig, get_peft_model, set_peft_model_state_dict, PeftModel
 import random
-from torch.utils.data import Dataset, DataLoader, Sampler
+
+from paddle.io import Dataset, DataLoader,Sampler
 from flow_grpo.ema import EMAModuleWrapper
+
 
 tqdm = partial(tqdm.tqdm, dynamic_ncols=True)
 
@@ -49,13 +52,14 @@ class TextPromptDataset(Dataset):
         return len(self.prompts)
     
     def __getitem__(self, idx):
-        return {"prompt": self.prompts[idx], "metadata": {}}
+        return {"prompt": self.prompts[idx], "metadata": {}},idx
 
     @staticmethod
     def collate_fn(examples):
-        prompts = [example["prompt"] for example in examples]
-        metadatas = [example["metadata"] for example in examples]
-        return prompts, metadatas
+        prompts = [example[0]["prompt"] for example in examples]  # example[0] 是字典
+        metadatas = [example[0]["metadata"] for example in examples]
+        idxs = [example[1] for example in examples]
+        return {"prompts": prompts, "metadata":metadatas, "idxs":idxs}   
 
 class GenevalPromptDataset(Dataset):
     def __init__(self, dataset, split='train'):
@@ -94,17 +98,16 @@ class DistributedKRepeatSampler(Sampler):
     def __iter__(self):
         while True:
             # Generate a deterministic random sequence to ensure all replicas are synchronized
-            g = torch.Generator()
-            g.manual_seed(self.seed + self.epoch)
+            paddle.seed(self.seed + self.epoch)
             
             # Randomly select m unique samples
-            indices = torch.randperm(len(self.dataset), generator=g)[:self.m].tolist()
+            indices = paddle.randperm(len(self.dataset))[:self.m].tolist()
             
             # Repeat each sample k times to generate n*b total samples
             repeated_indices = [idx for idx in indices for _ in range(self.k)]
             
             # Shuffle to ensure uniform distribution
-            shuffled_indices = torch.randperm(len(repeated_indices), generator=g).tolist()
+            shuffled_indices = paddle.randperm(len(repeated_indices)).tolist()
             shuffled_samples = [repeated_indices[i] for i in shuffled_indices]
             
             # Split samples to each replica
@@ -122,7 +125,7 @@ class DistributedKRepeatSampler(Sampler):
 
 
 def compute_text_embeddings(prompt, text_encoders, tokenizers, max_sequence_length, device):
-    with torch.no_grad():
+    with paddle.no_grad():
         prompt_embeds, pooled_prompt_embeds = encode_prompt(
             text_encoders, tokenizers, prompt, max_sequence_length
         )
@@ -173,7 +176,7 @@ def create_generator(prompts, base_seed):
         hash_digest = hashlib.sha256(prompt.encode()).digest()
         prompt_hash_int = int.from_bytes(hash_digest[:4], 'big')  # Take the first 4 bytes as part of the seed
         seed = (base_seed + prompt_hash_int) % (2**31) # Ensure the number is within a valid range
-        gen = torch.Generator().manual_seed(seed)
+        gen = paddle.Generator().manual_seed(seed)
         generators.append(gen)
     return generators
 
@@ -181,8 +184,8 @@ def create_generator(prompts, base_seed):
 def compute_log_prob(transformer, pipeline, sample, j, embeds, pooled_embeds, config):
     if config.train.cfg:
         noise_pred = transformer(
-            hidden_states=torch.cat([sample["latents"][:, j]] * 2),
-            timestep=torch.cat([sample["timesteps"][:, j]] * 2),
+            hidden_states=paddle.cat([sample["latents"][:, j]] * 2),
+            timestep=paddle.cat([sample["timesteps"][:, j]] * 2),
             encoder_hidden_states=embeds,
             pooled_projections=pooled_embeds,
             return_dict=False,
@@ -220,8 +223,8 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
         ema.copy_ema_to(transformer_trainable_parameters, store_temp=True)
     neg_prompt_embed, neg_pooled_prompt_embed = compute_text_embeddings([""], text_encoders, tokenizers, max_sequence_length=128, device=accelerator.device)
 
-    sample_neg_prompt_embeds = neg_prompt_embed.repeat(config.sample.test_batch_size, 1, 1)
-    sample_neg_pooled_prompt_embeds = neg_pooled_prompt_embed.repeat(config.sample.test_batch_size, 1)
+    sample_neg_prompt_embeds = neg_prompt_embed.tile([config.sample.test_batch_size, 1, 1])
+    sample_neg_pooled_prompt_embeds = neg_pooled_prompt_embed.tile([config.sample.test_batch_size, 1])
 
     # test_dataloader = itertools.islice(test_dataloader, 2)
     all_rewards = defaultdict(list)
@@ -231,7 +234,7 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
             disable=not accelerator.is_local_main_process,
             position=0,
         ):
-        prompts, prompt_metadata = test_batch
+        prompts, prompt_metadata = (test_batch[0]["prompt"], test_batch[0]["metadata"])
         prompt_embeds, pooled_prompt_embeds = compute_text_embeddings(
             prompts, 
             text_encoders, 
@@ -244,7 +247,7 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
             sample_neg_prompt_embeds = sample_neg_prompt_embeds[:len(prompt_embeds)]
             sample_neg_pooled_prompt_embeds = sample_neg_pooled_prompt_embeds[:len(prompt_embeds)]
         with autocast():
-            with torch.no_grad():
+            with paddle.no_grad():
                 images, _, _ = pipeline_with_logprob(
                     pipeline,
                     prompt_embeds=prompt_embeds,
@@ -253,27 +256,28 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
                     negative_pooled_prompt_embeds=sample_neg_pooled_prompt_embeds,
                     num_inference_steps=config.sample.eval_num_steps,
                     guidance_scale=config.sample.guidance_scale,
-                    output_type="pt",
+                    output_type="pd",
                     height=config.resolution,
                     width=config.resolution, 
                     noise_level=0,
                 )
+                
         rewards = executor.submit(reward_fn, images, prompts, prompt_metadata, only_strict=False)
         # yield to to make sure reward computation starts
         time.sleep(0)
         rewards, reward_metadata = rewards.result()
 
         for key, value in rewards.items():
-            rewards_gather = accelerator.gather(torch.as_tensor(value, device=accelerator.device)).cpu().numpy()
+            rewards_gather = accelerator.gather(paddle.to_tensor(value, place=accelerator.device)).cpu().numpy()
             all_rewards[key].append(rewards_gather)
     
-    last_batch_images_gather = accelerator.gather(torch.as_tensor(images, device=accelerator.device)).cpu().numpy()
+    last_batch_images_gather = accelerator.gather(paddle.to_tensor(images, place=accelerator.device)).cpu().numpy()
     last_batch_prompt_ids = tokenizers[0](
         prompts,
         padding="max_length",
         max_length=256,
         truncation=True,
-        return_tensors="pt",
+        return_tensors="pd",
     ).input_ids.to(accelerator.device)
     last_batch_prompt_ids_gather = accelerator.gather(last_batch_prompt_ids).cpu().numpy()
     last_batch_prompts_gather = pipeline.tokenizer.batch_decode(
@@ -281,7 +285,7 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
     )
     last_batch_rewards_gather = {}
     for key, value in rewards.items():
-        last_batch_rewards_gather[key] = accelerator.gather(torch.as_tensor(value, device=accelerator.device)).cpu().numpy()
+        last_batch_rewards_gather[key] = accelerator.gather(paddle.to_tensor(value, place=accelerator.device)).cpu().numpy()
 
     all_rewards = {key: np.concatenate(value) for key, value in all_rewards.items()}
     if accelerator.is_main_process:
@@ -291,8 +295,10 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
             sample_indices = range(num_samples)
             for idx, index in enumerate(sample_indices):
                 image = last_batch_images_gather[index]
+                print(f"Image array shape before transpose: {image.shape}, dtype: {image.dtype}")
                 pil = Image.fromarray(
-                    (image.transpose(1, 2, 0) * 255).astype(np.uint8)
+                    ((image.transpose(1, 2, 0))* 255).round().clip(0, 255).astype(np.uint8)
+                    # image.transpose(1, 2, 0)
                 )
                 pil = pil.resize((config.resolution, config.resolution))
                 pil.save(os.path.join(tmpdir, f"{idx}.jpg"))
@@ -401,14 +407,14 @@ def main(_):
 
     # For mixed precision training we cast all non-trainable weigths (vae, non-lora text_encoder and non-lora transformer) to half-precision
     # as these weights are only used for inference, keeping weights in full precision is not required.
-    inference_dtype = torch.float32
+    inference_dtype = paddle.float32
     if accelerator.mixed_precision == "fp16":
-        inference_dtype = torch.float16
+        inference_dtype = paddle.float16
     elif accelerator.mixed_precision == "bf16":
-        inference_dtype = torch.bfloat16
+        inference_dtype = paddle.bfloat16
 
     # Move vae and text_encoder to device and cast to inference_dtype
-    pipeline.vae.to(accelerator.device, dtype=torch.float32)
+    pipeline.vae.to(accelerator.device)
     pipeline.text_encoder.to(accelerator.device, dtype=inference_dtype)
     pipeline.text_encoder_2.to(accelerator.device, dtype=inference_dtype)
     pipeline.text_encoder_3.to(accelerator.device, dtype=inference_dtype)
@@ -447,8 +453,9 @@ def main(_):
     
     # Enable TF32 for faster training on Ampere GPUs,
     # cf https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices
-    if config.allow_tf32:
-        torch.backends.cuda.matmul.allow_tf32 = True
+    if config.device_id ==0:
+        paddle.set_device(f"gpu:{config.device_id}")
+    
 
     # Initialize the optimizer
     if config.train.use_8bit_adam:
@@ -461,14 +468,15 @@ def main(_):
 
         optimizer_cls = bnb.optim.AdamW8bit
     else:
-        optimizer_cls = torch.optim.AdamW
+        optimizer_cls = paddle.optimizer.AdamW
 
     optimizer = optimizer_cls(
-        transformer_trainable_parameters,
-        lr=config.train.learning_rate,
-        betas=(config.train.adam_beta1, config.train.adam_beta2),
+        parameters = transformer_trainable_parameters,
+        learning_rate=config.train.learning_rate,
+        beta1 = config.train.adam_beta1, 
+        beta2 = config.train.adam_beta2,
         weight_decay=config.train.adam_weight_decay,
-        eps=config.train.adam_epsilon,
+        epsilon=config.train.adam_epsilon,
     )
 
     # prepare prompt and reward fn
@@ -494,7 +502,7 @@ def main(_):
             train_dataset,
             batch_sampler=train_sampler,
             num_workers=1,
-            collate_fn=TextPromptDataset.collate_fn,
+            # collate_fn=TextPromptDataset.collate_fn,
             # persistent_workers=True
         )
 
@@ -502,7 +510,7 @@ def main(_):
         test_dataloader = DataLoader(
             test_dataset,
             batch_size=config.sample.test_batch_size,
-            collate_fn=TextPromptDataset.collate_fn,
+            # collate_fn=lambda examples: TextPromptDataset.collate_fn(examples),
             shuffle=False,
             num_workers=8,
         )
@@ -540,10 +548,10 @@ def main(_):
 
     neg_prompt_embed, neg_pooled_prompt_embed = compute_text_embeddings([""], text_encoders, tokenizers, max_sequence_length=128, device=accelerator.device)
 
-    sample_neg_prompt_embeds = neg_prompt_embed.repeat(config.sample.train_batch_size, 1, 1)
-    train_neg_prompt_embeds = neg_prompt_embed.repeat(config.train.batch_size, 1, 1)
-    sample_neg_pooled_prompt_embeds = neg_pooled_prompt_embed.repeat(config.sample.train_batch_size, 1)
-    train_neg_pooled_prompt_embeds = neg_pooled_prompt_embed.repeat(config.train.batch_size, 1)
+    sample_neg_prompt_embeds = neg_prompt_embed.tile([config.sample.train_batch_size, 1, 1])
+    train_neg_prompt_embeds = neg_prompt_embed.tile([config.train.batch_size, 1, 1])
+    sample_neg_pooled_prompt_embeds = neg_pooled_prompt_embed.tile([config.sample.train_batch_size, 1])
+    train_neg_pooled_prompt_embeds = neg_pooled_prompt_embed.tile([config.train.batch_size, 1])
 
     if config.sample.num_image_per_prompt == 1:
         config.per_prompt_stat_tracking = False
@@ -617,7 +625,8 @@ def main(_):
             position=0,
         ):
             train_sampler.set_epoch(epoch * config.sample.num_batches_per_epoch + i)
-            prompts, prompt_metadata = next(train_iter)
+            test_batch = next(train_iter)
+            prompts,prompt_metadata =(test_batch[0]["prompt"], test_batch[0]["metadata"])
 
             prompt_embeds, pooled_prompt_embeds = compute_text_embeddings(
                 prompts, 
@@ -631,7 +640,7 @@ def main(_):
                 padding="max_length",
                 max_length=256,
                 truncation=True,
-                return_tensors="pt",
+                return_tensors="pd",
             ).input_ids.to(accelerator.device)
 
             # sample
@@ -640,7 +649,7 @@ def main(_):
             else:
                 generator = None
             with autocast():
-                with torch.no_grad():
+                with paddle.no_grad():
                     images, latents, log_probs = pipeline_with_logprob(
                         pipeline,
                         prompt_embeds=prompt_embeds,
@@ -649,21 +658,24 @@ def main(_):
                         negative_pooled_prompt_embeds=sample_neg_pooled_prompt_embeds,
                         num_inference_steps=config.sample.num_steps,
                         guidance_scale=config.sample.guidance_scale,
-                        output_type="pt",
+                        output_type="pd",
                         height=config.resolution,
                         width=config.resolution, 
                         noise_level=config.sample.noise_level,
+                        
                         generator=generator
                 )
+        
 
-            latents = torch.stack(
-                latents, dim=1
+            latents = paddle.stack(
+                latents, axis=1
             )  # (batch_size, num_steps + 1, 16, 96, 96)
-            log_probs = torch.stack(log_probs, dim=1)  # shape after stack (batch_size, num_steps)
+            log_probs = paddle.stack(log_probs, axis=1)  # shape after stack (batch_size, num_steps)
 
-            timesteps = pipeline.scheduler.timesteps.repeat(
-                config.sample.train_batch_size, 1
-            )  # (batch_size, num_steps)
+            timesteps = paddle.tile(
+                pipeline.scheduler.timesteps,
+                [config.sample.train_batch_size, 1]
+            ) # (batch_size, num_steps)
 
             # compute rewards asynchronously
             rewards = executor.submit(reward_fn, images, prompts, prompt_metadata, only_strict=True)
@@ -697,16 +709,16 @@ def main(_):
             rewards, reward_metadata = sample["rewards"].result()
             # accelerator.print(reward_metadata)
             sample["rewards"] = {
-                key: torch.as_tensor(value, device=accelerator.device).float()
+                key: paddle.to_tensor(value, place=accelerator.device).astype('float32')
                 for key, value in rewards.items()
             }
 
         # collate samples into dict where each entry has shape (num_batches_per_epoch * sample.batch_size, ...)
         samples = {
-            k: torch.cat([s[k] for s in samples], dim=0)
+            k: paddle.concat([s[k] for s in samples], axis=0)
             if not isinstance(samples[0][k], dict)
             else {
-                sub_key: torch.cat([s[k][sub_key] for s in samples], dim=0)
+                sub_key: paddle.concat([s[k][sub_key] for s in samples], axis=0)
                 for sub_key in samples[0][k]
             }
             for k in samples[0].keys()
@@ -721,7 +733,7 @@ def main(_):
                 for idx, i in enumerate(sample_indices):
                     image = images[i]
                     pil = Image.fromarray(
-                        (image.cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
+                        ((paddle.transpose(image, [1, 2, 0])).numpy()* 255).round().clip(0, 255).astype(np.uint8)
                     )
                     pil = pil.resize((config.resolution, config.resolution))
                     pil.save(os.path.join(tmpdir, f"{idx}.jpg"))  # 使用新的索引
@@ -743,7 +755,7 @@ def main(_):
                 )
         samples["rewards"]["ori_avg"] = samples["rewards"]["avg"]
         # The purpose of repeating `adv` along the timestep dimension here is to make it easier to introduce timestep-dependent advantages later, such as adding a KL reward.
-        samples["rewards"]["avg"] = samples["rewards"]["avg"].unsqueeze(1).repeat(1, num_train_timesteps)
+        samples["rewards"]["avg"] =paddle.tile(samples["rewards"]["avg"].unsqueeze(1),[1, num_train_timesteps]) 
         # gather rewards across processes
         gathered_rewards = {key: accelerator.gather(value) for key, value in samples["rewards"].items()}
         gathered_rewards = {key: value.cpu().numpy() for key, value in gathered_rewards.items()}
@@ -788,9 +800,9 @@ def main(_):
             advantages = (gathered_rewards['avg'] - gathered_rewards['avg'].mean()) / (gathered_rewards['avg'].std() + 1e-4)
 
         # ungather advantages; we only need to keep the entries corresponding to the samples on this process
-        advantages = torch.as_tensor(advantages)
+        advantages = paddle.to_tensor(advantages)
         samples["advantages"] = (
-            advantages.reshape(accelerator.num_processes, -1, advantages.shape[-1])[accelerator.process_index]
+            paddle.reshape(advantages, [accelerator.num_processes, -1, advantages.shape[-1]])[accelerator.process_index]
             .to(accelerator.device)
         )
         if accelerator.is_local_main_process:
@@ -800,17 +812,17 @@ def main(_):
         del samples["prompt_ids"]
 
         # Get the mask for samples where all advantages are zero across the time dimension
-        mask = (samples["advantages"].abs().sum(dim=1) != 0)
+        mask = (samples["advantages"].abs().sum(axis=1) != 0)
         
         # If the number of True values in mask is not divisible by config.sample.num_batches_per_epoch,
         # randomly change some False values to True to make it divisible
         num_batches = config.sample.num_batches_per_epoch
         true_count = mask.sum()
         if true_count % num_batches != 0:
-            false_indices = torch.where(~mask)[0]
+            false_indices = paddle.where(~mask)[0]
             num_to_change = num_batches - (true_count % num_batches)
             if len(false_indices) >= num_to_change:
-                random_indices = torch.randperm(len(false_indices))[:num_to_change]
+                random_indices = paddle.randperm(len(false_indices))[:num_to_change]
                 mask[false_indices[random_indices]] = True
         if accelerator.is_main_process:
             wandb.log(
@@ -832,7 +844,7 @@ def main(_):
         #################### TRAINING ####################
         for inner_epoch in range(config.train.num_inner_epochs):
             # shuffle samples along batch dimension
-            perm = torch.randperm(total_batch_size, device=accelerator.device)
+            perm = paddle.randperm(total_batch_size, device=accelerator.device)
             samples = {k: v[perm] for k, v in samples.items()}
 
             # rebatch for training
@@ -857,10 +869,10 @@ def main(_):
             ):
                 if config.train.cfg:
                     # concat negative prompts to sample prompts to avoid two forward passes
-                    embeds = torch.cat(
+                    embeds = paddle.cat(
                         [train_neg_prompt_embeds[:len(sample["prompt_embeds"])], sample["prompt_embeds"]]
                     )
-                    pooled_embeds = torch.cat(
+                    pooled_embeds = paddle.cat(
                         [train_neg_pooled_prompt_embeds[:len(sample["pooled_prompt_embeds"])], sample["pooled_prompt_embeds"]]
                     )
                 else:
@@ -879,51 +891,51 @@ def main(_):
                         with autocast():
                             prev_sample, log_prob, prev_sample_mean, std_dev_t = compute_log_prob(transformer, pipeline, sample, j, embeds, pooled_embeds, config)
                             if config.train.beta > 0:
-                                with torch.no_grad():
+                                with paddle.no_grad():
                                     with transformer.module.disable_adapter():
                                         _, _, prev_sample_mean_ref, _ = compute_log_prob(transformer, pipeline, sample, j, embeds, pooled_embeds, config)
 
                         # grpo logic
-                        advantages = torch.clamp(
+                        advantages = paddle.clamp(
                             sample["advantages"][:, j],
                             -config.train.adv_clip_max,
                             config.train.adv_clip_max,
                         )
-                        ratio = torch.exp(log_prob - sample["log_probs"][:, j])
+                        ratio = paddle.exp(log_prob - sample["log_probs"][:, j])
                         unclipped_loss = -advantages * ratio
-                        clipped_loss = -advantages * torch.clamp(
+                        clipped_loss = -advantages * paddle.clamp(
                             ratio,
                             1.0 - config.train.clip_range,
                             1.0 + config.train.clip_range,
                         )
-                        policy_loss = torch.mean(torch.maximum(unclipped_loss, clipped_loss))
+                        policy_loss = paddle.mean(paddle.maximum(unclipped_loss, clipped_loss))
                         if config.train.beta > 0:
                             kl_loss = ((prev_sample_mean - prev_sample_mean_ref) ** 2).mean(dim=(1,2,3), keepdim=True) / (2 * std_dev_t ** 2)
-                            kl_loss = torch.mean(kl_loss)
+                            kl_loss = paddle.mean(kl_loss)
                             loss = policy_loss + config.train.beta * kl_loss
                         else:
                             loss = policy_loss
 
                         info["approx_kl"].append(
                             0.5
-                            * torch.mean((log_prob - sample["log_probs"][:, j]) ** 2)
+                            * paddle.mean((log_prob - sample["log_probs"][:, j]) ** 2)
                         )
                         info["clipfrac"].append(
-                            torch.mean(
+                            paddle.mean(
                                 (
-                                    torch.abs(ratio - 1.0) > config.train.clip_range
+                                    paddle.abs(ratio - 1.0) > config.train.clip_range
                                 ).float()
                             )
                         )
                         info["clipfrac_gt_one"].append(
-                            torch.mean(
+                            paddle.mean(
                                 (
                                     ratio - 1.0 > config.train.clip_range
                                 ).float()
                             )
                         )
                         info["clipfrac_lt_one"].append(
-                            torch.mean(
+                            paddle.mean(
                                 (
                                     1.0 - ratio > config.train.clip_range
                                 ).float()
@@ -950,7 +962,7 @@ def main(_):
                         #     i + 1
                         # ) % config.train.gradient_accumulation_steps == 0
                         # log training-related stuff
-                        info = {k: torch.mean(torch.stack(v)) for k, v in info.items()}
+                        info = {k: paddle.mean(paddle.stack(v)) for k, v in info.items()}
                         info = accelerator.reduce(info, reduction="mean")
                         info.update({"epoch": epoch, "inner_epoch": inner_epoch})
                         if accelerator.is_main_process:

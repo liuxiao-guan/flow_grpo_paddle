@@ -259,7 +259,7 @@ def eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerat
         padding="max_length",
         max_length=256,
         truncation=True,
-        return_tensors="pt",
+        return_tensors="pd",
     ).input_ids.to(accelerator.device)
     last_batch_prompt_ids_gather = accelerator.gather(last_batch_prompt_ids).cpu().numpy()
     last_batch_prompts_gather = pipeline.tokenizer.batch_decode(
@@ -584,11 +584,11 @@ def main(_):
 
     while True:
         #################### EVAL ####################
-        pipeline.transformer.eval()
-        if epoch % config.eval_freq == 0:
-            eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerator, global_step, eval_reward_fn, executor, autocast, num_train_timesteps, ema, transformer_trainable_parameters)
-        if epoch % config.save_freq == 0 and accelerator.is_main_process:
-            save_ckpt(config.save_dir, transformer, global_step, accelerator, ema, transformer_trainable_parameters, config)
+        # pipeline.transformer.eval()
+        # if epoch % config.eval_freq == 0:
+        #     eval(pipeline, test_dataloader, text_encoders, tokenizers, config, accelerator, global_step, eval_reward_fn, executor, autocast, num_train_timesteps, ema, transformer_trainable_parameters)
+        # if epoch % config.save_freq == 0 and accelerator.is_main_process:
+        #     save_ckpt(config.save_dir, transformer, global_step, accelerator, ema, transformer_trainable_parameters, config)
 
         #################### SAMPLING ####################
         pipeline.transformer.eval()
@@ -615,7 +615,7 @@ def main(_):
                 padding="max_length",
                 max_length=256,
                 truncation=True,
-                return_tensors="pt",
+                return_tensors="pd",
             ).input_ids.to(accelerator.device)
 
             # sample
@@ -818,73 +818,81 @@ def main(_):
                     leave=False,
                     disable=not accelerator.is_local_main_process,
                 ):
-                    with accelerator.accumulate(transformer):
-                        with autocast():
-                            prev_sample, log_prob, prev_sample_mean, std_dev_t = compute_log_prob(transformer, pipeline, sample, j, config)
-                            if config.train.beta > 0:
-                                with torch.no_grad():
-                                    with transformer.module.disable_adapter():
-                                        _, _, prev_sample_mean_ref, _ = compute_log_prob(transformer, pipeline, sample, j, config)
-
-                        # grpo logic
-                        advantages = torch.clamp(
-                            sample["advantages"][:, j],
-                            -config.train.adv_clip_max,
-                            config.train.adv_clip_max,
-                        )
-                        ratio = torch.exp(log_prob - sample["log_probs"][:, j])
-                        print("ratio", ratio)
-                        unclipped_loss = -advantages * ratio
-                        clipped_loss = -advantages * torch.clamp(
-                            ratio,
-                            1.0 - config.train.clip_range,
-                            1.0 + config.train.clip_range,
-                        )
-                        policy_loss = torch.mean(torch.maximum(unclipped_loss, clipped_loss))
+                    # Custom gradient accumulation without no_sync
+                    should_sync = (j + 1) % config.train.gradient_accumulation_steps == 0
+                    
+                    # Forward pass and loss computation
+                    with autocast():
+                        prev_sample, log_prob, prev_sample_mean, std_dev_t = compute_log_prob(transformer, pipeline, sample, j, config)
                         if config.train.beta > 0:
-                            kl_loss = ((prev_sample_mean - prev_sample_mean_ref) ** 2).mean(dim=(1,2,3), keepdim=True) / (2 * std_dev_t ** 2)
-                            kl_loss = torch.mean(kl_loss)
-                            loss = policy_loss + config.train.beta * kl_loss
-                        else:
-                            loss = policy_loss
+                            with torch.no_grad():
+                                with transformer.module.disable_adapter():
+                                    _, _, prev_sample_mean_ref, _ = compute_log_prob(transformer, pipeline, sample, j, config)
 
-                        info["approx_kl"].append(
-                            0.5
-                            * torch.mean((log_prob - sample["log_probs"][:, j]) ** 2)
-                        )
-                        info["clipfrac"].append(
-                            torch.mean(
-                                (
-                                    torch.abs(ratio - 1.0) > config.train.clip_range
-                                ).float()
-                            )
-                        )
-                        info["clipfrac_gt_one"].append(
-                            torch.mean(
-                                (
-                                    ratio - 1.0 > config.train.clip_range
-                                ).float()
-                            )
-                        )
-                        info["clipfrac_lt_one"].append(
-                            torch.mean(
-                                (
-                                    1.0 - ratio > config.train.clip_range
-                                ).float()
-                            )
-                        )
-                        info["policy_loss"].append(policy_loss)
-                        if config.train.beta > 0:
-                            info["kl_loss"].append(kl_loss)
+                    # grpo logic
+                    advantages = torch.clamp(
+                        sample["advantages"][:, j],
+                        -config.train.adv_clip_max,
+                        config.train.adv_clip_max,
+                    )
+                    ratio = torch.exp(log_prob - sample["log_probs"][:, j])
+                    print("ratio", ratio)
+                    unclipped_loss = -advantages * ratio
+                    clipped_loss = -advantages * torch.clamp(
+                        ratio,
+                        1.0 - config.train.clip_range,
+                        1.0 + config.train.clip_range,
+                    )
+                    policy_loss = torch.mean(torch.maximum(unclipped_loss, clipped_loss))
+                    if config.train.beta > 0:
+                        kl_loss = ((prev_sample_mean - prev_sample_mean_ref) ** 2).mean(dim=(1,2,3), keepdim=True) / (2 * std_dev_t ** 2)
+                        kl_loss = torch.mean(kl_loss)
+                        loss = policy_loss + config.train.beta * kl_loss
+                    else:
+                        loss = policy_loss
 
-                        info["loss"].append(loss)
+                    info["approx_kl"].append(
+                        0.5
+                        * torch.mean((log_prob - sample["log_probs"][:, j]) ** 2)
+                    )
+                    info["clipfrac"].append(
+                        torch.mean(
+                            (
+                                torch.abs(ratio - 1.0) > config.train.clip_range
+                            ).float()
+                        )
+                    )
+                    info["clipfrac_gt_one"].append(
+                        torch.mean(
+                            (
+                                ratio - 1.0 > config.train.clip_range
+                            ).float()
+                        )
+                    )
+                    info["clipfrac_lt_one"].append(
+                        torch.mean(
+                            (
+                                1.0 - ratio > config.train.clip_range
+                            ).float()
+                        )
+                    )
+                    info["policy_loss"].append(policy_loss)
+                    if config.train.beta > 0:
+                        info["kl_loss"].append(kl_loss)
 
-                        # backward pass
-                        accelerator.backward(loss)
-                        if accelerator.sync_gradients:
-                            accelerator.clip_grad_norm_(
-                                transformer.parameters(), config.train.max_grad_norm
-                            )
+                    info["loss"].append(loss)
+
+                    # Scale loss for gradient accumulation
+                    loss = loss / config.train.gradient_accumulation_steps
+                    
+                    # Backward pass
+                    accelerator.backward(loss)
+                    
+                    # Perform optimization step when needed
+                    if should_sync:
+                        accelerator.clip_grad_norm_(
+                            transformer.parameters(), config.train.max_grad_norm
+                        )
                         optimizer.step()
                         optimizer.zero_grad()
 

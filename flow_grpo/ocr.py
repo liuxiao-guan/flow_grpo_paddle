@@ -1,5 +1,5 @@
 from paddleocr import PaddleOCR
-import torch
+import paddle
 import numpy as np
 from Levenshtein import distance
 from typing import List, Union
@@ -18,10 +18,10 @@ class OcrScorer:
             show_log=False  # Disable unnecessary log output
         )
 
-    @torch.no_grad()
+    @paddle.no_grad()
     def __call__(self, 
                 images: Union[List[Image.Image], List[np.ndarray]], 
-                prompts: List[str]) -> torch.Tensor:
+                prompts: List[str]) -> paddle.Tensor:
         """
         Calculate OCR reward
         :param images: List of input images (PIL or numpy format)

@@ -1,0 +1,93 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python: scripts/train_sd3.py --config config/grpo.py:general_ocr_sd3_1gpu",
+            "type": "python",
+            "request": "launch",
+            "program": "scripts/train_sd3.py",
+            "env": {},
+            "console": "integratedTerminal",
+            "args": [
+                "--config",
+                "config/grpo.py:general_ocr_sd3_1gpu"
+            ],
+            "cwd": "/root/paddlejob/workspace/env_run/gxl/flow_grpo"
+        },
+        {
+            "name": "Python: scripts/train_flux.py --config config/grpo.py:pickscore_flux_8gpu",
+            "type": "python",
+            "request": "launch",
+            "program": "scripts/train_flux.py",
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "4"
+            },
+            "console": "integratedTerminal",
+            "args": [
+                "--config",
+                "config/grpo.py:pickscore_flux_8gpu"
+            ],
+            "cwd": "/root/paddlejob/workspace/env_run/gxl/flow_grpo"
+        },
+        {
+            "name": "Python: python -m accelerate launch --config_file scripts/accelerate_configs/deepspeed_zero1.yaml --num_processes=3 --main_process_port 29502 scripts/train_flux_origin.py --config config/grpo.py:pickscore_flux_8gpu",
+            "type": "python",
+            "request": "launch",
+            "program": "-m",
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "1,3,4"
+            },
+            "console": "integratedTerminal",
+            "args": [
+                "accelerate",
+                "launch",
+                "--config_file",
+                "scripts/accelerate_configs/deepspeed_zero1.yaml",
+                "--num_processes=3",
+                "--main_process_port",
+                "29502",
+                "scripts/train_flux_origin.py",
+                "--config",
+                "config/grpo.py:pickscore_flux_8gpu"
+            ],
+            "cwd": "/root/paddlejob/workspace/env_run/gxl/flow_grpo"
+        },
+        {
+            "name": "Python: python -m accelerate.commands.launch --config_file scripts/accelerate_configs/deepspeed_zero1.yaml --num_processes=3 --main_process_port 29502 scripts/train_flux_origin.py --config config/grpo.py:pickscore_flux_8gpu",
+            "type": "python",
+            "request": "launch",
+            "program": "-m",
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "1,3,4"
+            },
+            "console": "integratedTerminal",
+            "args": [
+                "accelerate.commands.launch",
+                "--config_file",
+                "scripts/accelerate_configs/deepspeed_zero1.yaml",
+                "--num_processes=3",
+                "--main_process_port",
+                "29502",
+                "scripts/train_flux_origin.py",
+                "--config",
+                "config/grpo.py:pickscore_flux_8gpu"
+            ],
+            "cwd": "/root/paddlejob/workspace/env_run/gxl/flow_grpo"
+        },
+        {
+            "name": "Python: python scripts/train_sd3.py --config config/grpo.py:general_ocr_sd3_1gpu",
+            "type": "python",
+            "request": "launch",
+            "program": "scripts/train_sd3.py",
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "1"
+            },
+            "console": "integratedTerminal",
+            "args": [
+                "--config",
+                "config/grpo.py:general_ocr_sd3_1gpu"
+            ],
+            "cwd": "/root/paddlejob/workspace/env_run/gxl/flow_grpo_paddle"
+        }
+    ]
+}

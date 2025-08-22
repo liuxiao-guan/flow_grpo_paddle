@@ -13,7 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 
-import torch
+import paddle
 
 
 def _encode_prompt_with_t5(
@@ -35,7 +35,7 @@ def _encode_prompt_with_t5(
             max_length=max_sequence_length,
             truncation=True,
             add_special_tokens=True,
-            return_tensors="pt",
+            return_tensors="pd",
         )
         text_input_ids = text_inputs.input_ids
     else:
@@ -50,8 +50,8 @@ def _encode_prompt_with_t5(
     _, seq_len, _ = prompt_embeds.shape
 
     # duplicate text embeddings and attention mask for each generation per prompt, using mps friendly method
-    prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1)
-    prompt_embeds = prompt_embeds.view(batch_size * num_images_per_prompt, seq_len, -1)
+    prompt_embeds = prompt_embeds.tile([1, num_images_per_prompt, 1])
+    prompt_embeds = prompt_embeds.reshape([batch_size * num_images_per_prompt, seq_len, -1])
 
     return prompt_embeds
 
@@ -73,7 +73,7 @@ def _encode_prompt_with_clip(
             padding="max_length",
             max_length=77,
             truncation=True,
-            return_tensors="pt",
+            return_tensors="pd",
         )
 
         text_input_ids = text_inputs.input_ids
@@ -89,8 +89,8 @@ def _encode_prompt_with_clip(
 
     _, seq_len, _ = prompt_embeds.shape
     # duplicate text embeddings for each generation per prompt, using mps friendly method
-    prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1)
-    prompt_embeds = prompt_embeds.view(batch_size * num_images_per_prompt, seq_len, -1)
+    prompt_embeds = prompt_embeds.tile([1, num_images_per_prompt, 1])
+    prompt_embeds = prompt_embeds.reshape([batch_size * num_images_per_prompt, seq_len, -1])
 
     return prompt_embeds, pooled_prompt_embeds
 
@@ -123,8 +123,8 @@ def encode_prompt(
         clip_prompt_embeds_list.append(prompt_embeds)
         clip_pooled_prompt_embeds_list.append(pooled_prompt_embeds)
 
-    clip_prompt_embeds = torch.cat(clip_prompt_embeds_list, dim=-1)
-    pooled_prompt_embeds = torch.cat(clip_pooled_prompt_embeds_list, dim=-1)
+    clip_prompt_embeds = paddle.concat(clip_prompt_embeds_list, axis=-1)
+    pooled_prompt_embeds = paddle.concat(clip_pooled_prompt_embeds_list, axis=-1)
 
     t5_prompt_embed = _encode_prompt_with_t5(
         text_encoders[-1],
@@ -136,9 +136,9 @@ def encode_prompt(
         device=device if device is not None else text_encoders[-1].device,
     )
 
-    clip_prompt_embeds = torch.nn.functional.pad(
+    clip_prompt_embeds = paddle.nn.functional.pad(
         clip_prompt_embeds, (0, t5_prompt_embed.shape[-1] - clip_prompt_embeds.shape[-1])
     )
-    prompt_embeds = torch.cat([clip_prompt_embeds, t5_prompt_embed], dim=-2)
+    prompt_embeds = paddle.concat([clip_prompt_embeds, t5_prompt_embed], axis=-2)
 
     return prompt_embeds, pooled_prompt_embeds

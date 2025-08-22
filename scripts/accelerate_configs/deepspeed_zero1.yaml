@@ -7,4 +7,4 @@ deepspeed_config:
   zero_stage: 1
 machine_rank: 0
 num_machines: 1
-num_processes: 8
+num_processes: 3
